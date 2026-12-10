@@ -91,6 +91,104 @@ class TestCliAndHttpApi(unittest.TestCase):
         finally:
             store.close()
 
+    def test_retest_endpoints_mask_lots_and_adjudicate_versions(self) -> None:
+        store = KettleStore(":memory:")
+        try:
+            state = AppState(store=store)
+            lots = [lot.to_dict() for lot in build_synthetic_feedstock(count=18, seed=909, void_ratio=0.0)]
+            target = lots[0]
+
+            code_reg, body_reg = dispatch_request(
+                "POST",
+                "/api/ester/retest/register",
+                {
+                    "kettle_id": target["kettle_id"],
+                    "feed_lot": target["feed_lot"],
+                    "batch_ts": target["batch_ts"],
+                    "reason_code": "high_ffa_recheck",
+                },
+                state,
+            )
+            self.assertEqual(code_reg, 200)
+            ticket_id = body_reg["ticket"]["ticket_id"]
+            self.assertEqual(body_reg["ticket"]["status"], "pending")
+
+            code_missing, _ = dispatch_request("POST", "/api/ester/retest/register", {"kettle_id": "KTL-01"}, state)
+            self.assertEqual(code_missing, 400)
+
+            # The pending lot is excluded while the remaining kettles still commit normally.
+            code_lots, body_lots = dispatch_request(
+                "POST",
+                "/api/ester/lots",
+                {"batch_id": "RT-B1", "idempotency_key": "api-rt-1", "expected_revision": 0, "lots": lots},
+                state,
+            )
+            self.assertEqual(code_lots, 200)
+            self.assertEqual(body_lots["pending_retest_excluded"], 1)
+            verdict = body_lots["release_verdict"]
+            self.assertIn(verdict["decision"], ("released", "held"))
+            self.assertEqual(len(verdict["verdict_digest"]), 24)
+            # The pending-retest marker is surfaced as an explicit reason whenever the batch is held.
+            if verdict["decision"] == "held":
+                self.assertTrue(any("pending_retest_lots" in r for r in verdict["reason_codes"]))
+
+            code_adj, body_adj = dispatch_request(
+                "POST", "/api/ester/retest/adjudicate", {"ticket_id": ticket_id}, state
+            )
+            self.assertEqual(code_adj, 200)
+            self.assertEqual(body_adj["adjudication"]["decision"], "reusable")
+
+            code_list, body_list = dispatch_request("GET", "/api/ester/retest?status=reusable", None, state)
+            self.assertEqual(code_list, 200)
+            self.assertEqual(len(body_list["tickets"]), 1)
+
+            code_bad_ticket, _ = dispatch_request(
+                "POST", "/api/ester/retest/adjudicate", {"ticket_id": "RT-NOPE"}, state
+            )
+            self.assertEqual(code_bad_ticket, 400)
+        finally:
+            store.close()
+
+    def test_reconcile_snapshot_hides_rolled_back_commits_by_default(self) -> None:
+        store = KettleStore(":memory:")
+        try:
+            state = AppState(store=store)
+            lots = [lot.to_dict() for lot in build_synthetic_feedstock(count=16, seed=910, void_ratio=0.0)]
+            status1, body1 = dispatch_request(
+                "POST", "/api/ester/lots",
+                {"batch_id": "SNAP-B1", "idempotency_key": "api-snap-1", "expected_revision": 0, "lots": lots},
+                state,
+            )
+            self.assertEqual(status1, 200)
+            status2, body2 = dispatch_request(
+                "POST", "/api/ester/lots",
+                {"batch_id": "SNAP-B2", "idempotency_key": "api-snap-2",
+                 "expected_revision": body1["revision"], "lots": lots},
+                state,
+            )
+            self.assertEqual(status2, 200)
+
+            dispatch_request(
+                "POST", "/api/ester/rollback", {"target_revision": 1, "reason": "snapshot_api"}, state
+            )
+            code_rec, body_rec = dispatch_request("GET", "/api/ester/reconcile", None, state)
+            self.assertEqual(code_rec, 200)
+            self.assertEqual(body_rec["active_revision"], 1)
+            self.assertTrue(body_rec["watermark_ok"])
+            effective_keys = {c["idempotency_key"] for c in body_rec["effective_commits"]}
+            self.assertEqual(effective_keys, {"api-snap-1"})
+            self.assertNotIn("rolled_back_commits", body_rec)
+            self.assertIn("open_holds", body_rec)
+
+            code_rec2, body_rec2 = dispatch_request(
+                "GET", "/api/ester/reconcile?include_rolled_back=true", None, state
+            )
+            self.assertEqual(code_rec2, 200)
+            rolled_keys = {c["idempotency_key"] for c in body_rec2["rolled_back_commits"]}
+            self.assertEqual(rolled_keys, {"api-snap-2"})
+        finally:
+            store.close()
+
     def test_ephemeral_port_http_server_smoke(self) -> None:
         store = KettleStore(":memory:")
         server, _ = create_http_server(host="127.0.0.1", port=0, store=store)

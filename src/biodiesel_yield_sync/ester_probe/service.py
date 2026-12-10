@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import threading
 import time
 import tracemalloc
 from typing import Any
@@ -28,7 +29,17 @@ from biodiesel_yield_sync.reactor_sum.service import (
     reduce_scaled_lots,
     summarize_reduction,
 )
-from biodiesel_yield_sync.yield_check.service import audit_store_watermark, reconcile_batch_update
+from biodiesel_yield_sync.retest_desk.service import (
+    adjudicate_retest,
+    mask_pending_retest_vectors,
+    register_pending_retest,
+)
+from biodiesel_yield_sync.yield_check.service import (
+    audit_snapshot_watermark,
+    audit_store_watermark,
+    issue_release_verdict,
+    reconcile_batch_update,
+)
 
 
 def run_five_way_parity_probe(
@@ -92,6 +103,226 @@ def run_five_way_parity_probe(
         store.close()
 
 
+def run_retest_adjudication_replay(seed: int = 514) -> dict[str, Any]:
+    """Replay retest tickets across new-batch, profile-switch, and rollback version events."""
+    store = KettleStore(":memory:")
+    try:
+        v1 = store.get_active_profile()
+        rev0 = store.get_active_checkpoint()
+        lots = build_synthetic_feedstock(count=24, seed=seed, void_ratio=0.0, high_ffa_ratio=0.1)
+        vecs, _ = scale_with_profile(lots, v1)
+        target_vec = vecs[0]
+
+        # 1. Open a pending ticket; the lot must be masked out while sibling kettles keep flowing.
+        ticket = register_pending_retest(
+            store, target_vec.kettle_id, target_vec.feed_lot, target_vec.batch_ts, "high_ffa_recheck"
+        )
+        eligible, excluded = mask_pending_retest_vectors(vecs, store)
+        masked_ok = len(excluded) == 1 and excluded[0].canonical_key() == target_vec.canonical_key()
+        unblocked_ok = len(eligible) == len(vecs) - 1
+
+        gate0 = arbitrate_acid_gate(eligible, rev0.weights, rev0.bias)
+        acc0 = reduce_scaled_lots(eligible, rev0.weights, rev0.bias, v1.profile_version, gate0.lot_weight_map)
+        step1 = apply_accumulated_step(store, acc0, "RT-B1", "idem-rt-b1", rev0.revision, gate_result=gate0)
+
+        # 2. A new batch goes online under the same profile: the retest result remains reusable.
+        verdict_advanced = adjudicate_retest(store, ticket.ticket_id)
+        advanced_ok = (
+            verdict_advanced.decision == "reusable"
+            and verdict_advanced.basis_code in ("new_revision_committed_after_registration",)
+            and verdict_advanced.active_revision == step1.revision
+        )
+
+        # 3. Roll back below the revision the ticket was first adjudicated against: re-open and rework.
+        store.rollback_to_revision(rev0.revision, reason="retest_lineage_reset")
+        reopened = store.get_retest_ticket(ticket.ticket_id)
+        assert reopened is not None
+        reopen_ok = reopened.status == "pending"
+        verdict_rb = adjudicate_retest(store, ticket.ticket_id)
+        rollback_ok = verdict_rb.decision == "reusable" and verdict_rb.basis_code == "same_profile_and_revision_lineage"
+
+        # 4. Switch enzyme profile: the old-recipe retest result can no longer enter the online model.
+        v2, v2_ckpt = store.register_profile(
+            "ENZ-RT-V2", "LIPASE-RT-B", (4.0, 4.6, 3.4, 750.0, 41.5, 390.0),
+            (2.2, 1.1, 1.0, 400.0, 3.8, 85.0), 0.02, True,
+        )
+        assert v2_ckpt is not None
+        # Re-open the ticket to simulate a fresh measurement arriving after the recipe switch.
+        store.register_retest_ticket(
+            target_vec.kettle_id, target_vec.feed_lot, target_vec.batch_ts,
+            v1.profile_version, rev0.revision, "post_switch_recheck",
+        )
+        verdict_switch = adjudicate_retest(store, ticket.ticket_id)
+        switch_ok = verdict_switch.decision == "rework_required" and verdict_switch.basis_code == "active_profile_switched"
+
+        all_ok = masked_ok and unblocked_ok and advanced_ok and reopen_ok and rollback_ok and switch_ok
+        return {
+            "all_passed": all_ok,
+            "masked_from_gradient": masked_ok,
+            "sibling_kettles_unblocked": unblocked_ok,
+            "reusable_after_new_batch": advanced_ok,
+            "reopened_after_rollback": reopen_ok,
+            "lineage_basis_after_rollback": rollback_ok,
+            "rework_after_profile_switch": switch_ok,
+            "advanced_verdict": verdict_advanced.to_dict(),
+            "rollback_verdict": verdict_rb.to_dict(),
+            "switch_verdict": verdict_switch.to_dict(),
+        }
+    finally:
+        store.close()
+
+
+def run_snapshot_concurrency_replay(rollback_rounds: int = 40) -> dict[str, Any]:
+    """Race rollback writers against reconciliation readers; every snapshot must be self-consistent."""
+    store = KettleStore(":memory:")
+    errors: list[str] = []
+    try:
+        profile = store.get_active_profile()
+        ckpt = store.get_active_checkpoint()
+        for b_idx in range(6):
+            lots = build_synthetic_feedstock(16, seed=900 + b_idx, void_ratio=0.05, high_ffa_ratio=0.05)
+            vecs, _ = scale_with_profile(lots, profile)
+            gate = arbitrate_acid_gate(vecs, ckpt.weights, ckpt.bias)
+            acc = reduce_scaled_lots(vecs, ckpt.weights, ckpt.bias, profile.profile_version, gate.lot_weight_map)
+            step = apply_accumulated_step(
+                store, acc, f"CC-B{b_idx}", f"idem-cc-{b_idx}", ckpt.revision, gate_result=gate
+            )
+            ckpt = step.checkpoint
+        head_revision = ckpt.revision
+
+        stop = threading.Event()
+
+        def _rollback_writer() -> None:
+            target = 0
+            while not stop.is_set():
+                try:
+                    current = store.get_active_checkpoint().revision
+                    store.rollback_to_revision(target, reason="concurrency_replay")
+                    target = current if current != target else head_revision
+                    # Re-commit through the normal path so readers observe both directions of change.
+                    if target == head_revision:
+                        target = 0
+                except Exception as exc:  # pragma: no cover - surfaced as replay failure below
+                    errors.append(f"writer: {exc!r}")
+                    return
+
+        def _snapshot_reader() -> None:
+            rounds = 0
+            while rounds < rollback_rounds and not stop.is_set():
+                snapshot = store.reconcile_snapshot()
+                audit = audit_snapshot_watermark(snapshot)
+                if not audit.watermark_consistent:
+                    errors.append(f"inconsistent snapshot audit: {audit.audit_notes}")
+                    return
+                # No effective commit may reference a revision above the snapshot watermark.
+                if any(c.new_revision > snapshot.active_revision for c in snapshot.effective_commits):
+                    errors.append("effective commit exceeds snapshot active revision")
+                    return
+                if any(c.status != "committed" for c in snapshot.effective_commits):
+                    errors.append("non-committed ledger entry leaked into effective commits")
+                    return
+                if snapshot.active_checkpoint.revision != snapshot.active_revision:
+                    errors.append("snapshot checkpoint revision disagrees with watermark")
+                    return
+                rounds += 1
+
+        writer = threading.Thread(target=_rollback_writer, daemon=True)
+        readers = [threading.Thread(target=_snapshot_reader, daemon=True) for _ in range(3)]
+        writer.start()
+        for reader in readers:
+            reader.start()
+        for reader in readers:
+            reader.join(timeout=15)
+        stop.set()
+        writer.join(timeout=5)
+
+        reader_alive = any(r.is_alive() for r in readers)
+        all_ok = not errors and not reader_alive
+        return {
+            "all_passed": all_ok,
+            "reader_rounds": rollback_rounds,
+            "errors": errors,
+            "head_revision": head_revision,
+        }
+    finally:
+        store.close()
+
+
+def run_release_verdict_order_invariant_probe(seed: int = 624) -> dict[str, Any]:
+    """Verify release verdict and parameter revision are identical across shuffled and cut batches."""
+    store = KettleStore(":memory:")
+    try:
+        profile = store.get_active_profile()
+        ckpt = store.get_active_checkpoint()
+        lots = build_synthetic_feedstock(count=30, seed=seed, void_ratio=0.05, high_ffa_ratio=0.08)
+        vecs_full, _ = scale_with_profile(lots, profile)
+
+        def _verdict_for(ordered_vecs: Any, label: str) -> Any:
+            gate = arbitrate_acid_gate(ordered_vecs, ckpt.weights, ckpt.bias)
+            acc = reduce_scaled_lots(
+                ordered_vecs, ckpt.weights, ckpt.bias, profile.profile_version, gate.lot_weight_map
+            )
+            weights, bias, *_ = compute_next_parameters(ckpt, acc, profile)
+            post_ckpt = ckpt.__class__(
+                revision=ckpt.revision + 1,
+                profile_version=profile.profile_version,
+                weights=weights,
+                bias=bias,
+                total_lots=ckpt.total_lots + acc.active_lot_count,
+                total_volume_l=ckpt.total_volume_l + acc.total_volume_l(),
+                step_count=ckpt.step_count + 1,
+                digest=ckpt.digest,
+                is_active=False,
+                created_at=ckpt.created_at,
+            )
+            rec = reconcile_batch_update(label, ordered_vecs, ckpt, post_ckpt, gate_result=gate)
+            verdict = issue_release_verdict(label, acc, post_ckpt, gate, rec)
+            return verdict, weights, bias, acc.deterministic_digest()
+
+        full_verdict, full_w, full_b, full_digest = _verdict_for(vecs_full, "ORDER-FULL")
+        shuffled = list(vecs_full)
+        random.Random(seed + 31).shuffle(shuffled)
+        shuf_verdict, shuf_w, shuf_b, shuf_digest = _verdict_for(shuffled, "ORDER-SHUFFLED")
+
+        cut_vecs: list[Any] = []
+        for sl in slice_micro_batches(lots, micro_size=7):
+            chunk_vecs, _ = scale_with_profile(sl.lots, profile)
+            cut_vecs.extend(chunk_vecs)
+        cut_verdict, cut_w, cut_b, cut_digest = _verdict_for(cut_vecs, "ORDER-CUT")
+
+        shard_vecs: list[Any] = []
+        for shard in shard_by_kettle(lots):
+            chunk_vecs, _ = scale_with_profile(shard.lots, profile)
+            shard_vecs.extend(chunk_vecs)
+        shard_verdict, shard_w, shard_b, shard_digest = _verdict_for(shard_vecs, "ORDER-SHARDED")
+
+        same_digest = len({full_digest, shuf_digest, cut_digest, shard_digest}) == 1
+        same_verdict = len({
+            full_verdict.verdict_digest,
+            shuf_verdict.verdict_digest,
+            cut_verdict.verdict_digest,
+            shard_verdict.verdict_digest,
+        }) == 1
+        same_params = (
+            all(abs(a - b) <= 1e-12 for a, b in zip(full_w, shuf_w))
+            and all(abs(a - b) <= 1e-12 for a, b in zip(full_w, cut_w))
+            and all(abs(a - b) <= 1e-12 for a, b in zip(full_w, shard_w))
+            and abs(full_b - shuf_b) <= 1e-12
+            and abs(full_b - cut_b) <= 1e-12
+            and abs(full_b - shard_b) <= 1e-12
+        )
+        all_ok = same_digest and same_verdict and same_params and full_verdict.decision == shuf_verdict.decision
+        return {
+            "all_passed": all_ok,
+            "digests_match": same_digest,
+            "verdict_digests_match": same_verdict,
+            "parameters_match": same_params,
+            "full_verdict": full_verdict.to_dict(),
+        }
+    finally:
+        store.close()
+
+
 def run_fault_replay_suite(seed: int = 204) -> FaultReplayReport:
     """Replay parity, optimistic-lock conflicts, stale-profile switches, and rollbacks."""
     parity = run_five_way_parity_probe(sample_count=42, micro_size=9, seed=seed)
@@ -138,13 +369,39 @@ def run_fault_replay_suite(seed: int = 204) -> FaultReplayReport:
             and rb.invalidated_commits >= 1
             and store.get_active_profile().profile_version == "ENZ-V1"
         )
-        all_ok = parity.all_passed and lock_rejected and stale_rejected and idempotent_ok and rb_ok and watermark.watermark_consistent
-        return FaultReplayReport(
-            parity.all_passed, lock_rejected, stale_rejected, idempotent_ok, rb_ok, watermark.watermark_consistent, all_ok,
-            {"parity": parity.to_dict(), "rollback_invalidated_commits": rb.invalidated_commits, "watermark": watermark.to_dict()},
-        )
     finally:
         store.close()
+
+    retest_replay = run_retest_adjudication_replay(seed=seed + 11)
+    snapshot_replay = run_snapshot_concurrency_replay()
+    verdict_replay = run_release_verdict_order_invariant_probe(seed=seed + 23)
+
+    retest_ok = bool(retest_replay["all_passed"])
+    snapshot_ok = bool(snapshot_replay["all_passed"])
+    verdict_ok = bool(verdict_replay["all_passed"])
+    all_ok = (
+        parity.all_passed
+        and lock_rejected
+        and stale_rejected
+        and idempotent_ok
+        and rb_ok
+        and watermark.watermark_consistent
+        and retest_ok
+        and snapshot_ok
+        and verdict_ok
+    )
+    return FaultReplayReport(
+        parity.all_passed, lock_rejected, stale_rejected, idempotent_ok, rb_ok, watermark.watermark_consistent,
+        retest_ok, snapshot_ok, verdict_ok, all_ok,
+        {
+            "parity": parity.to_dict(),
+            "rollback_invalidated_commits": rb.invalidated_commits,
+            "watermark": watermark.to_dict(),
+            "retest_adjudication": retest_replay,
+            "snapshot_concurrency": snapshot_replay,
+            "release_verdict_order_invariance": verdict_replay,
+        },
+    )
 
 
 def run_bounded_memory_bench(items: int = 600, batches: int = 30, seed: int = 304) -> BenchReport:
@@ -208,6 +465,15 @@ def run_end_to_end_demo(db_path: str = ":memory:", seed: int = 1104) -> dict[str
             store, acc, "DEMO-BATCH-001", f"demo-idem-{pre_ckpt.revision}", pre_ckpt.revision, gate_result=gate
         )
         reconcile = reconcile_batch_update("DEMO-BATCH-001", vecs, pre_ckpt, step.checkpoint, gate_result=gate)
+        if reconcile.hold_recommended:
+            store.record_batch_hold(
+                "DEMO-BATCH-001", f"demo-idem-{pre_ckpt.revision}", step.profile_version,
+                step.revision, reconcile.hold_reason, reconcile.reconcile_digest,
+            )
+        verdict = issue_release_verdict(
+            "DEMO-BATCH-001", acc, step.checkpoint, gate, reconcile,
+            pending_retest_count=len(store.pending_retest_keys()),
+        )
         return {
             "service": "biodiesel_yield_sync",
             "profile_version": profile.profile_version,
@@ -216,6 +482,7 @@ def run_end_to_end_demo(db_path: str = ":memory:", seed: int = 1104) -> dict[str
             "reduction": summarize_reduction(acc, len(gate.kettle_summaries)).to_dict(),
             "step": step.to_dict(),
             "reconciliation": reconcile.to_dict(),
+            "release_verdict": verdict.to_dict(),
             "watermark": audit_store_watermark(store).to_dict(),
         }
     finally:

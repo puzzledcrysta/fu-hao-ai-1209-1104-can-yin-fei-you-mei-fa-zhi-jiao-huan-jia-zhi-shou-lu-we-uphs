@@ -67,3 +67,25 @@ class WatermarkAudit:
         data = asdict(self)
         data["audit_notes"] = list(self.audit_notes)
         return data
+
+
+@dataclass(frozen=True)
+class ReleaseVerdict:
+    """Order-invariant batch release decision derived from reduction, gate, and reconciliation."""
+
+    batch_id: str
+    profile_version: str
+    revision: int
+    decision: str  # released / held
+    reason_codes: tuple[str, ...]
+    accepted_lots: int
+    downweighted_lots: int
+    isolated_lots: int
+    grad_digest: str
+    reconcile_digest: str
+    verdict_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["reason_codes"] = list(self.reason_codes)
+        return data

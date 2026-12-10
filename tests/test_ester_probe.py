@@ -9,7 +9,13 @@ from biodiesel_yield_sync.ester_probe.service import (
     run_end_to_end_demo,
     run_fault_replay_suite,
     run_five_way_parity_probe,
+    run_release_verdict_order_invariant_probe,
+    run_retest_adjudication_replay,
+    run_snapshot_concurrency_replay,
 )
+
+# Same tracemalloc ceiling enforced inside BenchReport; the new tables must not inflate it.
+MEMORY_BUDGET_KIB = 32768.0
 
 
 class TestEsterProbe(unittest.TestCase):
@@ -42,7 +48,31 @@ class TestEsterProbe(unittest.TestCase):
         self.assertTrue(report.idempotent_replay_verified)
         self.assertTrue(report.rollback_isolated_verified)
         self.assertTrue(report.watermark_consistent)
+        self.assertTrue(report.retest_adjudication_verified)
+        self.assertTrue(report.snapshot_concurrency_verified)
+        self.assertTrue(report.release_verdict_order_invariant)
         self.assertTrue(report.all_passed)
+
+    def test_retest_adjudication_replay_guards(self) -> None:
+        replay = run_retest_adjudication_replay(seed=515)
+        self.assertTrue(replay["all_passed"])
+        self.assertTrue(replay["masked_from_gradient"])
+        self.assertTrue(replay["sibling_kettles_unblocked"])
+        self.assertTrue(replay["reusable_after_new_batch"])
+        self.assertTrue(replay["reopened_after_rollback"])
+        self.assertTrue(replay["rework_after_profile_switch"])
+
+    def test_snapshot_concurrency_replay_never_mixes_versions(self) -> None:
+        replay = run_snapshot_concurrency_replay(rollback_rounds=20)
+        self.assertTrue(replay["all_passed"])
+        self.assertEqual(replay["errors"], [])
+
+    def test_release_verdict_order_invariant_probe(self) -> None:
+        replay = run_release_verdict_order_invariant_probe(seed=625)
+        self.assertTrue(replay["all_passed"])
+        self.assertTrue(replay["digests_match"])
+        self.assertTrue(replay["verdict_digests_match"])
+        self.assertTrue(replay["parameters_match"])
 
     def test_bounded_memory_bench_completes_within_budget(self) -> None:
         report = run_bounded_memory_bench(items=40, batches=5, seed=604)
@@ -52,6 +82,15 @@ class TestEsterProbe(unittest.TestCase):
         self.assertTrue(report.bounded_memory_ok)
         payload = report.to_dict()
         self.assertIn("peak_memory_kib", payload)
+
+    def test_default_scale_bench_holds_existing_time_and_memory_budget(self) -> None:
+        report = run_bounded_memory_bench(items=600, batches=30, seed=304)
+        self.assertTrue(report.bounded_memory_ok)
+        self.assertLess(report.peak_memory_kib, MEMORY_BUDGET_KIB)
+        # O(N) per-item footprint must stay bounded instead of scaling with batch history.
+        self.assertLess(report.memory_per_item_bytes, 4096.0)
+        self.assertGreater(report.throughput_lots_per_sec, 0.0)
+        self.assertLess(report.total_elapsed_ms, 30_000.0)
 
     def test_end_to_end_demo_returns_aligned_reconciliation(self) -> None:
         result = run_end_to_end_demo(db_path=":memory:", seed=1104)

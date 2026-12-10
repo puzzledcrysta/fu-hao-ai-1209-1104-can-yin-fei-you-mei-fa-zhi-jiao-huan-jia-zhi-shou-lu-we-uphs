@@ -107,3 +107,75 @@ class RollbackOutcome:
     invalidated_commits: int
     quarantined_count: int
     active_checkpoint: FameCheckpoint
+
+
+@dataclass(frozen=True)
+class BatchHoldRecord:
+    """Persisted reconciliation hold that survives the online model switch that motivated it."""
+
+    hold_id: str
+    batch_id: str
+    idempotency_key: str
+    profile_version: str
+    checkpoint_revision: int
+    hold_reason: str
+    reconcile_digest: str
+    status: str  # open / released / superseded
+    created_at: int
+    resolved_at: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RetestTicket:
+    """Pending or adjudicated re-test registration for a quarantined reactor feed lot."""
+
+    ticket_id: str
+    kettle_id: str
+    feed_lot: str
+    batch_ts: int
+    profile_version: str
+    registered_revision: int
+    reason_code: str
+    status: str  # pending / reusable / rework_required
+    verdict_basis: str
+    adjudicated_revision: int | None
+    created_at: int
+    adjudicated_at: int | None
+
+    def canonical_key(self) -> tuple[str, str, int]:
+        return (self.kettle_id, self.feed_lot, self.batch_ts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ReconcileSnapshot:
+    """Point-in-time, single-version view of the store used by every reconciliation read."""
+
+    active_revision: int
+    active_profile_version: str
+    active_checkpoint: FameCheckpoint
+    effective_commits: tuple[CommitRecord, ...]
+    rolled_back_commits: tuple[CommitRecord, ...]
+    isolated_lots: tuple[IsolatedLotRecord, ...]
+    open_holds: tuple[BatchHoldRecord, ...]
+    superseded_holds: tuple[BatchHoldRecord, ...]
+    pending_retest_tickets: tuple[RetestTicket, ...]
+    captured_at: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active_revision": self.active_revision,
+            "active_profile_version": self.active_profile_version,
+            "effective_commits": [c.to_dict() for c in self.effective_commits],
+            "rolled_back_commits": [c.to_dict() for c in self.rolled_back_commits],
+            "isolated_lots": [r.to_dict() for r in self.isolated_lots],
+            "open_holds": [h.to_dict() for h in self.open_holds],
+            "superseded_holds": [h.to_dict() for h in self.superseded_holds],
+            "pending_retest_tickets": [t.to_dict() for t in self.pending_retest_tickets],
+            "captured_at": self.captured_at,
+        }

@@ -10,6 +10,9 @@ from biodiesel_yield_sync.ester_probe.service import (
     run_end_to_end_demo,
     run_fault_replay_suite,
     run_five_way_parity_probe,
+    run_release_verdict_order_invariant_probe,
+    run_retest_adjudication_replay,
+    run_snapshot_concurrency_replay,
 )
 
 __all__ = [
@@ -20,4 +23,7 @@ __all__ = [
     "run_end_to_end_demo",
     "run_fault_replay_suite",
     "run_five_way_parity_probe",
+    "run_release_verdict_order_invariant_probe",
+    "run_retest_adjudication_replay",
+    "run_snapshot_concurrency_replay",
 ]

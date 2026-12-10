@@ -35,6 +35,9 @@ class FaultReplayReport:
     idempotent_replay_verified: bool
     rollback_isolated_verified: bool
     watermark_consistent: bool
+    retest_adjudication_verified: bool
+    snapshot_concurrency_verified: bool
+    release_verdict_order_invariant: bool
     all_passed: bool
     details: dict[str, Any]
 
