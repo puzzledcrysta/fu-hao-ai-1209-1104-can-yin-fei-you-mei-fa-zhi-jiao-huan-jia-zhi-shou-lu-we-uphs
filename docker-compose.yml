@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    container_name: biodiesel-yield-sync
+    ports:
+      - "18483:18483"
+    environment:
+      - BIODIESEL_DB_PATH=/tmp/biodiesel_yield_sync.sqlite3
+      - BIODIESEL_PORT=18483
+    restart: unless-stopped
